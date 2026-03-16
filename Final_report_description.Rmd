@@ -1,0 +1,315 @@
+---
+title: "STA 141A:  Predicting Wildfire Incidence in the United States"
+author: Jiarui Zhang 
+output: html_document
+---
+
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(tidyverse)
+library(lubridate)
+library(slider)
+library(pROC)
+library(randomForest)
+library(knitr)
+```
+
+Abstract
+
+This report utilizes historical wildfire records from the United States to develop a predictive model for wildfire occurrence. To focus on meaningful wildfire events, I restrict attention to notable fires with final burned area of at least 300 acres. I then aggregate wildfire records into spatial-temporal units defined by geographic grid cells and month, and define a binary outcome indicating whether at least one notable wildfire occurred in a given cell-month. Exploratory data analysis is used to investigate temporal, seasonal, and spatial wildfire patterns. Finally, I compare a baseline logistic regression model with a random forest model using time-aware validation and Area Under the ROC Curve (AUC). The results show that wildfire incidence is strongly seasonal and geographically uneven. In the final comparison, logistic regression outperforms random forest, suggesting that the simpler model is better suited to this dataset and prediction task.
+
+## Overview
+
+The goal of this project is to predict whether a notable wildfire will occur in a given geographic area during a future month. Rather than modeling every recorded wildfire, I focus on larger fires that are more meaningful for understanding wildfire risk. This makes the prediction problem more relevant and also reduces the influence of extremely small fires that may reflect very different processes.
+
+This report includes:
+careful data preprocessing and construction of the modeling dataset.
+exploratory data analysis to understand wildfire patterns.
+predictive modeling using two models.
+time-aware validation and model comparison.
+interpretation of results for a general audience.
+
+
+## 1. Data Preprocessing
+1.1 Load data
+```{r}
+wildfires <- read.csv("C:/Users/Jeffr/Downloads/wildfires_sample_100k.csv")
+dim(wildfires)
+names(wildfires)
+```
+The dataset contains 100,000 wildfire records and 39 variables, including wildfire size, date, latitude, longitude, state, and cause-related information.
+
+1.2 Initial inspection
+```{r}
+glimpse(wildfires)
+summary(wildfires)
+colSums(is.na(wildfires))
+```
+At the start of the analysis, I inspected the structure of the dataset and checked for missing values. Although the dataset includes many descriptive variables, only a subset is needed to construct the prediction task.
+
+1.3 Define notable fires
+The project description recommends restricting attention to notable fires, with 300 acres suggested as a reasonable threshold. I follow that recommendation and define a notable wildfire as one with final burned area of at least 300 acres.
+```{r}
+wf_notable <- wildfires %>%
+  filter(FIRE_SIZE >= 300)
+
+tibble(
+  total_fires = nrow(wildfires),
+  notable_fires = nrow(wf_notable),
+  proportion_notable = mean(wildfires$FIRE_SIZE >= 300, na.rm = TRUE)
+) %>%
+  kable(digits = 3)
+```
+The table above shows how much the sample is reduced after filtering to notable fires. This choice helps in two ways. First, it makes the analysis more focused on fires that are operationally meaningful rather than very small incidents. Second, it reduces some of the extreme imbalance that would result from modeling all wildfire records. Even after this filtering step, wildfire incidence remains rare, but the resulting dataset is more aligned with the project’s goal.
+
+1.4 Restrict to the contiguous United States
+Although the project focuses on the contiguous United States, the sample dataset includes some observations outside the lower 48 states. To keep the analysis consistent with the project scope, I restrict the data to a rough bounding box for the contiguous U.S. using latitude and longitude
+```{r}
+wf_notable <- wildfires %>%
+  filter(FIRE_SIZE >= 300) %>%
+  filter(
+    LATITUDE >= 24, LATITUDE <= 50,
+    LONGITUDE >= -125, LONGITUDE <= -66
+  ) 
+dim(wf_notable)
+```
+After filtering to notable fires and restricting the study region, the working wildfire-level dataset contains 1,284 observations.
+
+1.5 Construct date variables
+The original DISCOVERY_DATE variable is stored in a Julian-style numeric format, so instead of using it directly, I construct a standard calendar date using FIRE_YEAR and DISCOVERY_DOY.From this constructed date, I create a month-level variable ym, along with month and year components that are used later in both exploratory analysis and modeling.
+This step is important because the prediction task is defined at the monthly level rather than at the individual-fire level.
+
+1.6 Construct spatial units
+I define the spatial unit as a 1-degree latitude-longitude grid cell. This choice is simple, interpretable, and avoids dependence on administrative boundaries.
+```{r}
+wf_notable <- wf_notable %>%
+  mutate(
+    DISC_DATE = as.Date(DISCOVERY_DOY - 1,
+                        origin = paste0(FIRE_YEAR, "-01-01")),
+    ym = floor_date(DISC_DATE, "month"),
+    month = month(ym),
+    year = year(ym),
+    lat_bin = floor(LATITUDE),
+    lon_bin = floor(LONGITUDE)
+  )
+head(wf_notable[, c("FIRE_YEAR", "DISCOVERY_DOY", "DISC_DATE", "LATITUDE", "LONGITUDE", "FIRE_SIZE")])
+```
+
+1.7 Construct predictors
+For each grid cell and month, I define the outcome variable fire as:
+
+1 if at least one notable wildfire occurred in that cell during that month
+
+0 otherwise
+
+To create both fire and non-fire observations, I build the full set of observed grid cells and months and then merge in the wildfire counts. Missing combinations are treated as no-fire observations.
+```{r}
+fire_cells <- wf_notable %>%
+  count(lat_bin, lon_bin, ym, name = "n_fires") %>%
+  mutate(fire = 1)
+
+all_cells <- expand_grid(
+  lat_bin = sort(unique(wf_notable$lat_bin)),
+  lon_bin = sort(unique(wf_notable$lon_bin)),
+  ym = sort(unique(wf_notable$ym))
+)
+
+model_df <- all_cells %>%
+  left_join(fire_cells, by = c("lat_bin", "lon_bin", "ym")) %>%
+  mutate(
+    fire = ifelse(is.na(fire), 0, fire),
+    n_fires = ifelse(is.na(n_fires), 0, n_fires),
+    year = year(ym),
+    month = month(ym),
+    month_sin = sin(2 * pi * month / 12),
+    month_cos = cos(2 * pi * month / 12)
+  ) %>%
+  arrange(lat_bin, lon_bin, ym) %>%
+  group_by(lat_bin, lon_bin) %>%
+  mutate(
+    fire_lag1 = lag(fire, 1, default = 0),
+    fire_roll12 = slide_dbl(fire, sum, .before = 11, .complete = FALSE)
+  ) %>%
+  ungroup()
+
+dim(model_df)
+summary(model_df$fire)
+```
+1.8 Summary table
+```{r}
+summary_tbl <- tibble(
+  observations = nrow(model_df),
+  unique_cells = n_distinct(paste(model_df$lat_bin, model_df$lon_bin)),
+  months = n_distinct(model_df$ym),
+  wildfire_rate = mean(model_df$fire)
+)
+
+kable(summary_tbl, digits = 3)
+```
+The final modeling dataset contains 285,600 grid-cell-month observations and 11 variables. The outcome variable is highly imbalanced: only about 0.43% of observations contain at least one notable wildfire. This imbalance is expected, since most places and months do not experience a large wildfire. Even after filtering to notable fires, the prediction task remains difficult because wildfire incidence is still a relatively rare event.
+
+## 2. Exploratory Data Analysis
+2.1 Wildfire incidence over time
+```{r}
+model_df %>%
+  group_by(ym) %>%
+  summarise(fire_rate = mean(fire), .groups = "drop") %>%
+  ggplot(aes(x = ym, y = fire_rate)) +
+  geom_line() +
+  labs(
+    title = "Monthly Wildfire Incidence Over Time",
+    x = "Month",
+    y = "Share of grid cells with notable wildfire"
+  )
+```
+The monthly wildfire incidence plot shows that wildfire activity varies over time rather than staying constant. Some periods have noticeably higher wildfire incidence than others, which suggests that the underlying process is influenced by broader environmental or climatic variation. This also suggests that a time-aware validation strategy is appropriate, since the data are not exchangeable across time.
+
+2.2 Seasonality of wildfire incidence
+```{r}
+model_df %>%
+  group_by(month) %>%
+  summarise(fire_rate = mean(fire), .groups = "drop") %>%
+  ggplot(aes(x = factor(month), y = fire_rate)) +
+  geom_col() +
+  labs(
+    title = "Seasonality of Wildfire Incidence",
+    x = "Month",
+    y = "Share of grid cells with notable wildfire"
+  )
+```
+This plot reveals the seasonal pattern of wildfire incidence. Some months show much higher wildfire risk than others, indicating that seasonality is an important feature that should be included in the prediction models.
+
+2.3 Spatial distribution of wildfire incidence
+```{r}
+model_df %>%
+  group_by(lat_bin, lon_bin) %>%
+  summarise(fire_rate = mean(fire), .groups = "drop") %>%
+  ggplot(aes(x = lon_bin, y = lat_bin, fill = fire_rate)) +
+  geom_tile() +
+  labs(
+    title = "Spatial Distribution of Wildfire Incidence",
+    x = "Longitude grid",
+    y = "Latitude grid",
+    fill = "Fire rate"
+  )
+```
+The spatial heatmap shows that wildfire incidence is highly uneven across the United States. Some regions experience much higher rates of notable wildfire than others, which suggest the use of spatial predictors.
+
+2.4 Recent fire history and wildfire outcome
+```{r}
+ggplot(model_df, aes(x = factor(fire), y = fire_roll12)) +
+  geom_boxplot() +
+  labs(
+    title = "Recent Fire History by Wildfire Outcome",
+    x = "Wildfire this month",
+    y = "Rolling 12-month fire count"
+  )
+```
+The boxplot comparing fire_roll12 between fire and non-fire observations suggests that recent local wildfire history is informative. Grid-cell-months with a wildfire tend to be associated with larger recent rolling fire counts, which points to persistence in wildfire activity. This makes fire_roll12 a reasonable predictor in the classification models.
+
+## 3. Modeling
+The response variable in this project is fire, which equals 1 if at least one notable wildfire occurs in a given grid cell during a given month and 0 otherwise.
+
+The predictor choices come directly from the exploratory analysis. Because the EDA shows strong seasonality, I include month_sin and month_cos. Because wildfire incidence varies across space, I include lat_bin and lon_bin. Because recent fire history appears informative, I include fire_roll12.
+
+3.1 Train-test split
+To respect the temporal structure of the data, I use a time-aware split rather than a random split. Observations from years up to 2009 are used for training, and observations from 2010 onward are used for testing.
+```{r}
+train_df <- model_df %>% filter(year <= 2009)
+test_df  <- model_df %>% filter(year >= 2010)
+
+dim(train_df)
+dim(test_df)
+```
+This produces 216,000 training observations and 69,600 test observations.This approach is important because it avoids using future information to predict the past, which would create data leakage and give an overly optimistic sense of model performance.
+
+3.2 Baseline model: Logistic regression
+I use logistic regression as the baseline model because it is simple, interpretable, and appropriate for binary classification.
+```{r}
+log_mod <- glm(
+  fire ~ lat_bin + lon_bin + month_sin + month_cos + fire_roll12,
+  data = train_df,
+  family = binomial()
+)
+
+summary(log_mod)
+```
+The model can be written as
+
+\[
+\text{logit}\big(P(\text{fire}=1)\big)
+=
+\beta_0 + \beta_1 \text{lat\_bin} + \beta_2 \text{lon\_bin}
++ \beta_3 \text{month\_sin} + \beta_4 \text{month\_cos}
++ \beta_5 \text{fire\_roll12}.
+\]
+
+This model predicts the probability that a given grid cell will experience at least one notable wildfire in a given month. Its main advantage is that the coefficients are relatively easy to interpret.
+
+The logistic regression results show that wildfire incidence depends strongly on geography, seasonality, and recent local fire history. Both latitude and longitude are statistically significant, indicating meaningful spatial variation in wildfire risk across the study region. The seasonal terms are also significant, which supports the pattern seen in the EDA. The strongest predictor is fire_roll12, which suggests that recent wildfire history is very useful for predicting current wildfire incidence.
+
+3.3 Second model: Random forest
+As a second model, I use random forest. I chose this model because it can capture nonlinear patterns and interactions among predictors.
+```{r}
+rf_mod <- randomForest(
+  factor(fire) ~ lat_bin + lon_bin + month_sin + month_cos + fire_roll12,
+  data = train_df,
+  ntree = 200
+)
+
+rf_mod
+```
+However, greater flexibility does not always mean better performance. Because the data are highly imbalanced, a more complex model may still struggle to identify the rare wildfire cases.
+
+## 4. Model Fitting and Validation
+4.1 Generate predicted probabilities
+```{r}
+test_df <- test_df %>%
+  mutate(
+    p_log = predict(log_mod, newdata = test_df, type = "response"),
+    p_rf = predict(rf_mod, newdata = test_df, type = "prob")[, 2]
+  )
+roc_log <- roc(test_df$fire, test_df$p_log)
+roc_rf  <- roc(test_df$fire, test_df$p_rf)
+
+auc_tbl <- tibble(
+  model = c("Logistic regression", "Random forest"),
+  AUC = c(as.numeric(auc(roc_log)), as.numeric(auc(roc_rf)))
+)
+
+kable(auc_tbl, digits = 4)
+```
+The logistic regression model achieves an AUC of 0.9842, while the random forest model achieves an AUC of 0.8888. Based on AUC, logistic regression performs substantially better on the test data.
+
+4.2 ROC diagnostic plot
+```{r}
+plot(roc_log, col = "blue", main = "ROC Curves on Test Data")
+plot(roc_rf, col = "red", add = TRUE)
+legend(
+  "bottomright",
+  legend = c("Logistic regression", "Random forest"),
+  col = c("blue", "red"),
+  lwd = 2
+)
+```
+The ROC curves provide a visual comparison of model performance across classification thresholds. The logistic regression curve lies above the random forest curve for most thresholds, confirming that logistic regression offers stronger discrimination between wildfire and non-wildfire observations.
+
+4.3 Interpretation of random forest performance
+Although random forest is more flexible, its performance is worse than that of logistic regression in this setting.The response variable exhibits extreme imbalance: wildfire cases constitute only a minuscule proportion of all observed samples. In such a context, a model may achieve a low overall error rate yet still perform poorly in identifying those rare "positive class" instances—namely, the wildfire cases.
+
+The random forest results suggest exactly this problem: the model handles the majority non-fire class well, but it is less effective at identifying the minority wildfire class. In contrast, logistic regression appears to generalize better, possibly because the selected predictors already capture much of the main signal in a relatively structured way.
+
+An important finding from this comparison is that a more complex model does not automatically outperform a simpler one. In this project, logistic regression provides both stronger predictive performance and easier interpretability.
+
+## 5. Summary
+
+This project developed predictive models for notable wildfire incidence in the contiguous United States using historical wildfire records. After restricting the data to larger fires and constructing a grid-cell-by-month dataset, the analysis showed that wildfire incidence is strongly seasonal, geographically uneven, and related to recent local fire history.
+
+The baseline logistic regression model and the random forest model were both fit using the same core predictors and evaluated with a time-aware train-test split. Although random forest is more flexible, logistic regression achieved better test-set performance, with an AUC of 0.9842 compared with 0.8888 for random forest.
+
+From a practical perspective, research findings indicate that wildfire risk is highest in regions characterized by distinct seasonal fire patterns and recent localized wildfire activity. Geography, seasonal timing, and recent fire history all appear to be important for understanding when and where larger wildfires occur.
+
+There are several directions for future improvement. The most obvious extension would be to add external predictors such as weather, drought, vegetation, and land-cover information. Another useful direction would be to apply methods designed specifically for imbalanced classification, since rare-event prediction is one of the main challenges in this dataset.
